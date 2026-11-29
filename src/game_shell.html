@@ -98,6 +98,12 @@ html[data-ui-lang="ja"] [lang="en"], html[data-ui-lang="en"] [lang="ja"]{display
 .rankBox li span{flex:0 1 auto;min-width:0;max-width:11em;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .rankBox li b{flex:none;margin-left:auto}
 .rankBox li.me{background:#fde6c8;border-radius:6px}
+/* 1〜3位は金・銀・銅のメダル（順位の数字を丸の中に。絵文字は使わない。点数の色は変えない。2026-11-29 運営者）。「まだ記録がありません」の行は b がないので :has(> b) で外す */
+.rankBox ol>li:nth-child(-n+3):has(> b){align-items:center;min-height:32px;box-sizing:border-box;font-size:15px;font-weight:700}
+.rankBox ol>li:nth-child(-n+3):has(> b)::before{content:counter(rk);display:grid;place-items:center;min-width:0;width:22px;height:22px;margin:0 3px 0 calc(2.2em - 22px);border-radius:50%;font-family:'Hiragino Mincho ProN','Yu Mincho','Noto Serif JP',serif;font-size:12px;font-weight:700;line-height:1;box-shadow:inset 0 0 0 2px rgba(0,0,0,.18)}
+.rankBox ol>li:nth-child(1):has(> b)::before{background:#f2c230;color:#4a3200}
+.rankBox ol>li:nth-child(2):has(> b)::before{background:#c9d0d8;color:#2e3540}
+.rankBox ol>li:nth-child(3):has(> b)::before{background:#cf8a52;color:#3e1f08}
 .rk-note{font-size:11px;color:var(--mute);margin:6px 0 4px}
 /* 登録の確認（2026-11-25。game_tail.js の rkForm）：名前と注意書き。結果画面の上の広告の帯はない（ジーニーのオーバーレイだけ）ので、下はオーバーレイの高さ（--adB）を空ける */
 #rankConfirm{box-sizing:border-box;width:min(380px,calc(100% - 32px));bottom:var(--adB,0px);max-height:calc(100dvh - 32px - var(--adB,0px));overflow-y:auto;padding:20px 20px 18px;border:0;border-radius:18px;background:var(--paper);color:var(--ink);box-shadow:0 10px 40px rgba(60,40,20,.25);text-align:center}
