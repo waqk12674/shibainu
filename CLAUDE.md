@@ -33,6 +33,9 @@
 - ジーニーの余白（#geniee_overlay_boots）の高さを `--adB` にし、canvas の高さを `calc(100% - var(--adB))` で縮める。canvas は `height:auto` だと上下の指定で伸びない。座標の計算はウィンドウではなく `cv.clientWidth/Height` を使う。
 - 手元の自動抜き（`__game.auto`）は1秒に何十回も抜くので、ランキングに送ると Worker の「ありえない記録」の判定ではじかれる（正しい動き）。
 - つかむ判定（pick）は、しっぽを立てた形には追いつかない（見た目だけ動かしている）。
+- 毛玉は、綿の塊を InstancedMesh 2つ（中身・ふち。`cotPush`／毎回 `cotSync` が画面に入る塊を three と同じ順に詰め直す）、着地した房を1つの大きなジオメトリ（`pileAdd`）にまとめてある。毛玉に部品を足すときは Mesh を増やさない（増やすと抜くたびに draw call が増える。2026-12-01 軽量化で 80回抜いて 280→80）。
+- 引いている房と浮き毛の曲がりは頂点シェーダー（`tuftVS`。VS を文字列で置き換えて作るので、dog_template.html・mkgame.py で毛の VS の main の先頭・`ttan(aTan.xyz)`・`vLP = position…` の行を変えたら tuftVS も直す）。抜いた瞬間の形は同じ式の `tuftPoints`。
+- 属性の一部だけ変えたら `markRange`（r128 の updateRange）。needsUpdate だけ立てると、前に積んだ範囲しか送られないことがある（aAlive・毛玉）。
 
 ## 調整する場所
 - game_tail.js の `G`（angerK・decay・irrit・radius・fluff・slowSp・moveK・holdK・time・flEvery・flLife・flMax・bonusU）。`?debug=1` の「調整」パネルでも試せる。

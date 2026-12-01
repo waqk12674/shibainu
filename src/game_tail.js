@@ -72,7 +72,18 @@ for (const P_ of PARTS) totalUnits += P_.p.ug.userData.N + 0.3 * P_.p.gg.userDat
 // ---- 引いている房（抜く毛をそのまま引っぱって見せる）
 let pull = null;
 const ray = new THREE.Raycaster(), ndc = new THREE.Vector2();
-function setAlive(geo, list, val) { const a = geo.attributes.aAlive.array; for (const s of list) a.fill(val, s * PTS * 2, (s + 1) * PTS * 2); geo.attributes.aAlive.needsUpdate = true; }
+// 変えた範囲だけ GPU に送る（r128 の updateRange。送ったあと three が count を -1 に戻す。同じコマで何度か変えたら範囲をまとめる）
+function markRange(a, lo, hi) {
+  const r = a.updateRange;
+  if (r.count >= 0) { const e = Math.max(r.offset + r.count, hi); r.offset = Math.min(r.offset, lo); r.count = e - r.offset; } else { r.offset = lo; r.count = hi - lo; }
+  a.needsUpdate = true;
+}
+function setAlive(geo, list, val) {
+  if (!list.length) return;
+  const at = geo.attributes.aAlive, a = at.array; let lo = Infinity, hi = -1;
+  for (const s of list) { a.fill(val, s * PTS * 2, (s + 1) * PTS * 2); if (s < lo) lo = s; if (s > hi) hi = s; }
+  markRange(at, lo * PTS * 2, (hi + 1) * PTS * 2);
+}
 function pointerWorld(cx, cy, depthPoint) {
   ndc.set(cx / cv.clientWidth * 2 - 1, -(cy / cv.clientHeight) * 2 + 1);
   const p = new THREE.Vector3(ndc.x, ndc.y, 0.5).unproject(camera), dir = p.sub(camera.position).normalize();
@@ -155,7 +166,19 @@ const endOrbit = e => { if (orbit && e.pointerId === orbit.id) orbit = null; };
 cv.addEventListener('pointerup', endOrbit); cv.addEventListener('pointercancel', endOrbit);
 
 const tuftU = Object.assign({}, U, { uW0: { value: P.w0 * 5 }, uSun: { value: 0.7 }, uSpec: { value: 0.3 }, uOpac: { value: 0.85 } });
-function makeTuft(P_, uL, gL, creamAll) {
+// 引いている房と浮き毛の曲がり方は、頂点シェーダーで毎コマ計算する。JS はつまむ所（uPinch）と伸び（uB）を渡すだけ（2026-12-01 軽量化。式は tuftPoints と同じ）
+// 頂点ごとに、毛の根元・先・先のずらし・隣の点（元の位置と t）を持たせ、曲げた2点の差を毛の向きにする（前は JS で毎コマ全頂点を書き直していた）
+const vsRep = (s, a, b) => { if (!s.includes(a)) throw new Error('tuftVS: ' + a.slice(0, 40)); return s.replace(a, b); };
+const tuftVS = [
+  ['void main(){\n  float side = sign(aTS);', `attribute vec3 aRoot, aEnd, aOff; attribute vec4 aNb; uniform vec3 uPinch; uniform float uB, uSpr;
+vec3 tbend(vec3 o, float t, vec3 p){ vec3 c = aRoot + (aEnd - aRoot) * 0.5; float u = 1.0 - t; vec3 q = u * u * aRoot + 2.0 * t * u * c + t * t * p; return o + (q - o) * (uB * min(1.0, t * 2.5)); }
+void main(){
+  float side = sign(aTS); float t0 = abs(aTS) - 0.002; vec3 tP = uPinch + aOff * uSpr, dP = tbend(position, t0, tP), dN = tbend(aNb.xyz, aNb.w, tP), dT = aNb.w > t0 ? dN - dP : dP - dN;`],
+  ['ttan(aTan.xyz)', 'ttan(dT)'],
+  ['vLP = position; vec4 wp = modelMatrix * vec4(tpos(position) + adisp(position), 1.0);', 'vLP = dP; vec4 wp = modelMatrix * vec4(tpos(dP) + adisp(dP), 1.0);'],
+].reduce((s, [a, b]) => vsRep(s, a, b), VS);
+const flyMat = new THREE.ShaderMaterial({ uniforms: tuftU, vertexShader: VS, fragmentShader: FS, transparent: true, depthWrite: false, side: THREE.DoubleSide });   // 抜けて毛玉へ飛んでいく房（形は JS で書く）
+function makeTuft(P_, uL, gL, creamAll, offK = 1) {
   // 見た目は1本を4本に増やして、つまんだ束らしく見せる（量の計算は元の本数）
   const src = [...uL.map(s => [P_.p.ug, s, 1]), ...gL.map(s => [P_.p.gg, s, 0])], K = 4;
   const N = src.length * K, pos = new Float32Array(N * PTS * 3), cream = new Uint8Array(N), typ = new Uint8Array(N);
@@ -170,10 +193,27 @@ function makeTuft(P_, uL, gL, creamAll) {
   }
   const geo = ribbon(pos, N, 1, cream, null, null);
   const rt = geo.attributes.aRT.array; for (let s = 0; s < N; s++) if (!typ[s]) for (let v = s * PTS * 2; v < (s + 1) * PTS * 2; v++) rt[v] -= 2;
-  const mat = new THREE.ShaderMaterial({ uniforms: tuftU, vertexShader: VS, fragmentShader: FS, transparent: true, depthWrite: false, side: THREE.DoubleSide });
+  const mat = new THREE.ShaderMaterial({ uniforms: Object.assign({}, tuftU, { uPinch: { value: new THREE.Vector3() }, uB: { value: 0 }, uSpr: { value: 1 } }), vertexShader: tuftVS, fragmentShader: FS, transparent: true, depthWrite: false, side: THREE.DoubleSide });
   const mesh = new THREE.Mesh(geo, mat); mesh.renderOrder = 13; mesh.frustumCulled = false; P_.parent.add(mesh);
   const off = new Float32Array(N * 3); for (let j = 0; j < N * 3; j++) off[j] = (Math.random() - 0.5) * 0.014;
-  return { mesh, orig: pos.slice(), N, off };
+  if (offK !== 1) for (let j = 0; j < N * 3; j++) off[j] *= offK;   // 浮き毛は先をふわっと広げる
+  // シェーダーで曲げるための頂点ごとの値（根元・先・ずらし・隣の点）と、先の平均（つまむ所の計算用）
+  const nv = N * PTS * 2, aRoot = new Float32Array(nv * 3), aEnd = new Float32Array(nv * 3), aOff = new Float32Array(nv * 3), aNb = new Float32Array(nv * 4), endM = new THREE.Vector3(), offM = new THREE.Vector3();
+  for (let s = 0; s < N; s++) {
+    const r0 = s * PTS * 3, e0 = r0 + (PTS - 1) * 3, o0 = s * 3;
+    endM.x += pos[e0]; endM.y += pos[e0 + 1]; endM.z += pos[e0 + 2]; offM.x += off[o0]; offM.y += off[o0 + 1]; offM.z += off[o0 + 2];
+    for (let i = 0; i < PTS; i++) {
+      const j = i < PTS - 1 ? i + 1 : i - 1, nb = r0 + j * 3;
+      for (let sd = 0; sd < 2; sd++) {
+        const v = (s * PTS + i) * 2 + sd;
+        for (let c = 0; c < 3; c++) { aRoot[v * 3 + c] = pos[r0 + c]; aEnd[v * 3 + c] = pos[e0 + c]; aOff[v * 3 + c] = off[o0 + c]; aNb[v * 4 + c] = pos[nb + c]; }
+        aNb[v * 4 + 3] = j / (PTS - 1);
+      }
+    }
+  }
+  geo.setAttribute('aRoot', new THREE.BufferAttribute(aRoot, 3)); geo.setAttribute('aEnd', new THREE.BufferAttribute(aEnd, 3)); geo.setAttribute('aOff', new THREE.BufferAttribute(aOff, 3)); geo.setAttribute('aNb', new THREE.BufferAttribute(aNb, 4));
+  if (N) { endM.divideScalar(N); offM.divideScalar(N); }
+  return { mesh, orig: pos, N, off, endM, offM, pinV: new THREE.Vector3(), b: 0 };
 }
 
 // ---- つまむ指（抜いている間だけ、毛の束の先に親指と人差し指を出す。2026-11-23 運営者）
@@ -236,28 +276,27 @@ function updateHand(dt) {
   }
 }
 const _v = new THREE.Vector3();
-function updateTuft(q, pinchL, stretch) {
-  const T = q.tuft, P3 = T.mesh.geometry.attributes.position.array, TA = T.mesh.geometry.attributes.aTan.array, O = T.orig;
-  const b = Math.min(1, stretch); let tx_ = 0, ty_ = 0, tz_ = 0;
+function updateTuft(q, pinchL, stretch) {   // 房をつまむ所へ曲げる（曲げるのは頂点シェーダー。ここは uniform を渡すだけ）
+  const T = q.tuft, u = T.mesh.material.uniforms, b = Math.min(1, stretch), spr = 1 - 0.5 * b;
+  T.pinV.copy(pinchL); T.b = b; u.uPinch.value.copy(pinchL); u.uB.value = b; u.uSpr.value = spr;
+  // 束の先（指でつまむ所）＝毛の先の点の平均。先の点（t = 1）は、元の先から「つまむ所＋ずらし」へ b だけ寄る
+  T.tip = T.N ? T.endM.clone().multiplyScalar(1 - b).addScaledVector(pinchL, b).addScaledVector(T.offM, spr * b) : new THREE.Vector3();
+}
+function tuftPoints(T) {   // いまの房の形（親の座標で、毛ごとに PTS 点）。抜いた瞬間に1回だけ使う。式は tuftVS の tbend と同じ
+  const O = T.orig, out = new Float32Array(T.N * PTS * 3), b = T.b, spr = 1 - 0.5 * b, pin = T.pinV;
   for (let s = 0; s < T.N; s++) {
     const r0 = s * PTS * 3, rx = O[r0], ry = O[r0 + 1], rz = O[r0 + 2];
-    const px = pinchL.x + T.off[s * 3] * (1 - 0.5 * b), py = pinchL.y + T.off[s * 3 + 1] * (1 - 0.5 * b), pz = pinchL.z + T.off[s * 3 + 2] * (1 - 0.5 * b);
+    const px = pin.x + T.off[s * 3] * spr, py = pin.y + T.off[s * 3 + 1] * spr, pz = pin.z + T.off[s * 3 + 2] * spr;
     const ex = O[r0 + (PTS - 1) * 3], ey = O[r0 + (PTS - 1) * 3 + 1], ez = O[r0 + (PTS - 1) * 3 + 2];
     const cx = rx + (ex - rx) * 0.5, cy = ry + (ey - ry) * 0.5, cz = rz + (ez - rz) * 0.5;
-    let lx = rx, ly = ry, lz = rz;
     for (let i = 0; i < PTS; i++) {
       const t = i / (PTS - 1), k = r0 + i * 3;
       const qx = (1 - t) * (1 - t) * rx + 2 * t * (1 - t) * cx + t * t * px, qy = (1 - t) * (1 - t) * ry + 2 * t * (1 - t) * cy + t * t * py, qz = (1 - t) * (1 - t) * rz + 2 * t * (1 - t) * cz + t * t * pz;
       const w = b * Math.min(1, t * 2.5);
-      const x = O[k] + (qx - O[k]) * w, y = O[k + 1] + (qy - O[k + 1]) * w, z = O[k + 2] + (qz - O[k + 2]) * w;
-      for (let sd = 0; sd < 2; sd++) { const v = (s * PTS + i) * 2 + sd; P3[v * 3] = x; P3[v * 3 + 1] = y; P3[v * 3 + 2] = z; }
-      if (i > 0) { let tx = x - lx, ty = y - ly, tz = z - lz; const l = Math.hypot(tx, ty, tz) || 1; for (const ii of [i - 1, i]) for (let sd = 0; sd < 2; sd++) { const v = (s * PTS + ii) * 2 + sd; TA[v * 4] = tx / l * 127; TA[v * 4 + 1] = ty / l * 127; TA[v * 4 + 2] = tz / l * 127; } }
-      lx = x; ly = y; lz = z;
+      out[k] = O[k] + (qx - O[k]) * w; out[k + 1] = O[k + 1] + (qy - O[k + 1]) * w; out[k + 2] = O[k + 2] + (qz - O[k + 2]) * w;
     }
-    tx_ += lx; ty_ += ly; tz_ += lz;
   }
-  T.tip = new THREE.Vector3(tx_, ty_, tz_).divideScalar(Math.max(1, T.N));   // 束の先（指でつまむ所）
-  T.mesh.geometry.attributes.position.needsUpdate = true; T.mesh.geometry.attributes.aTan.needsUpdate = true;
+  return out;
 }
 function pullUpdate(dt) {
   if (!pull) return;
@@ -284,9 +323,10 @@ function pop(q, pinchW) {
   for (let v = 0; v < bd.length; v++) { const dx = bp[v * 3] - q.local.x, dy = bp[v * 3 + 1] - q.local.y, dz = bp[v * 3 + 2] - q.local.z, d2 = dx * dx + dy * dy + dz * dz; if (d2 < R * R * 2) bd[v] = Math.max(0.15, bd[v] - 0.55 * Math.exp(-d2 / (R * R) * 2)); }
   bg.attributes.aDens.needsUpdate = true;
   const mesh = q.tuft.mesh; mesh.updateMatrixWorld(); const geo = mesh.geometry;
-  const N = q.tuft.N, from = new Float32Array(N * PTS * 3), P3 = geo.attributes.position.array, v3 = new THREE.Vector3();
-  for (let s = 0; s < N; s++) for (let i = 0; i < PTS; i++) { v3.fromArray(P3, ((s * PTS + i) * 2) * 3).applyMatrix4(mesh.matrixWorld); v3.toArray(from, (s * PTS + i) * 3); }
+  const N = q.tuft.N, from = new Float32Array(N * PTS * 3), loc = tuftPoints(q.tuft), v3 = new THREE.Vector3();
+  for (let k = 0; k < N * PTS; k++) { v3.fromArray(loc, k * 3).applyMatrix4(mesh.matrixWorld); v3.toArray(from, k * 3); }
   scene.add(mesh); mesh.position.set(0, 0, 0); mesh.quaternion.identity(); mesh.scale.set(1, 1, 1);
+  mesh.material.dispose(); mesh.material = flyMat;   // ここからは JS で形を書く（曲げる用の属性は着地で geometry ごと捨てる。消すと GPU の領域が残る）
   const addV = frac * G.fluff * META.vol * (q.floater ? 1.5 : 1), dia0 = Math.cbrt(3 * pileV / (4 * Math.PI)) * 200; pileV += addV;
   gainPop(Math.cbrt(3 * pileV / (4 * Math.PI)) * 200 - dia0, toScreen(pinchW), !!q.floater);   // 毛玉の直径が何cm増えたかを、抜いた所に出す（2026-11-24 運営者）
   const cs = clumpShape(from, N, addV);
@@ -344,7 +384,7 @@ function spawnFloater() {
     if (uL.length < 30) continue;
     setAlive(ug, uL, 0); setAlive(gg, gL, 0);
     const n = new THREE.Vector3(pos[b + 3] - pos[b], pos[b + 4] - pos[b + 1], pos[b + 5] - pos[b + 2]).normalize().add(new THREE.Vector3(0, 0.6, 0)).normalize();
-    const tuft = makeTuft(P_, uL, gL, 255); for (let j = 0; j < tuft.off.length; j++) tuft.off[j] *= r / 0.009;   // 先をふわっと広げる
+    const tuft = makeTuft(P_, uL, gL, 255, r / 0.009);   // 先をふわっと広げる
     floaters.push({ P: P_, c, r, n, uL, gL, tuft, age: 0, ph: Math.random() * 6.28, mt: 0, grab: false });
     return;
   }
@@ -413,11 +453,12 @@ function clumpShape(from, N, addV) {
 }
 // 綿の塊：詰まった中身と、ふちが透けてやわらかい外側
 const blobGeo = new THREE.IcosahedronGeometry(1, 3);
-const cottonVS = `uniform float uSeed; varying vec3 vN, vW, vP; 
+// 塊は InstancedMesh（中身・ふちの2つ）にまとめる。位置・大きさ・回転は instanceMatrix、模様の種は aSeed（2026-12-01 軽量化。前は塊ごとに Mesh と材質を作っていた）
+const cottonVS = `attribute float aSeed; varying vec3 vN, vW, vP;
 float hh(vec3 p){ p=fract(p*0.3183+0.1); p*=17.0; return fract(p.x*p.y*p.z*(p.x+p.y+p.z)); }
 float nz(vec3 x){ vec3 i=floor(x), f=fract(x); f=f*f*(3.0-2.0*f); return mix(mix(mix(hh(i),hh(i+vec3(1,0,0)),f.x),mix(hh(i+vec3(0,1,0)),hh(i+vec3(1,1,0)),f.x),f.y),mix(mix(hh(i+vec3(0,0,1)),hh(i+vec3(1,0,1)),f.x),mix(hh(i+vec3(0,1,1)),hh(i+vec3(1,1,1)),f.x),f.y),f.z); }
-void main(){ vec3 q = position * 1.6 + uSeed; float d = (nz(q) - 0.5) * 0.45 + (nz(q * 2.7) - 0.5) * 0.3 + (nz(q * 6.0) - 0.5) * 0.15; vec3 p = position * (1.0 + d);
-  vN = normalize(mat3(modelMatrix) * normal); vec4 w = modelMatrix * vec4(p, 1.0); vW = w.xyz; vP = p; gl_Position = projectionMatrix * viewMatrix * w; }`;
+void main(){ vec3 q = position * 1.6 + aSeed; float d = (nz(q) - 0.5) * 0.45 + (nz(q * 2.7) - 0.5) * 0.3 + (nz(q * 6.0) - 0.5) * 0.15; vec3 p = position * (1.0 + d);
+  mat4 mm = modelMatrix * instanceMatrix; vN = normalize(mat3(mm) * normal); vec4 w = mm * vec4(p, 1.0); vW = w.xyz; vP = p; gl_Position = projectionMatrix * viewMatrix * w; }`;
 const cottonFS = `precision highp float; uniform vec3 uL, uF, uPileC; uniform float uPileR, uSoft, uFade; varying vec3 vN, vW, vP;
 float hh(vec3 p){ p=fract(p*0.3183+0.1); p*=17.0; return fract(p.x*p.y*p.z*(p.x+p.y+p.z)); }
 float nz(vec3 x){ vec3 i=floor(x), f=fract(x); f=f*f*(3.0-2.0*f); return mix(mix(mix(hh(i),hh(i+vec3(1,0,0)),f.x),mix(hh(i+vec3(0,1,0)),hh(i+vec3(1,1,0)),f.x),f.y),mix(mix(hh(i+vec3(0,0,1)),hh(i+vec3(1,0,1)),f.x),mix(hh(i+vec3(0,1,1)),hh(i+vec3(1,1,1)),f.x),f.y),f.z); }
@@ -440,16 +481,52 @@ void main(){
   gl_FragColor = vec4(c, a);
 }`;
 const pileU = { uPileC: { value: new THREE.Vector3() }, uPileR: { value: 0.05 }, uFade: { value: 1 } };
-function cottonMat(soft, seed) { return new THREE.ShaderMaterial({ uniforms: Object.assign({ uSeed: { value: seed }, uSoft: { value: soft } }, pileU, U), vertexShader: cottonVS, fragmentShader: cottonFS, transparent: !!soft, depthWrite: !soft, side: soft ? THREE.FrontSide : THREE.FrontSide }); }
+const cotMat = [0, 1].map(soft => new THREE.ShaderMaterial({ uniforms: Object.assign({ uSoft: { value: soft } }, pileU, U), vertexShader: cottonVS, fragmentShader: cottonFS, transparent: !!soft, depthWrite: !soft, side: THREE.FrontSide }));
+blobGeo.computeBoundingSphere();
+const cot = { n: 0, cap: 0, mesh: [null, null], p: [], seed: [], rad: [[], []], mat: [[], []], z: [] };   // mesh[0] 中身（不透明）、mesh[1] ふち（半透明・1.35倍）
+function cotGrow() {
+  const cap = Math.max(128, cot.cap * 2);
+  for (let k = 0; k < 2; k++) {
+    const old = cot.mesh[k]; if (old) { scene.remove(old); old.geometry.dispose(); old.dispose(); }
+    const g = blobGeo.clone(); g.setAttribute('aSeed', new THREE.InstancedBufferAttribute(new Float32Array(cap), 1));
+    const m = new THREE.InstancedMesh(g, cotMat[k], cap); m.count = 0; m.visible = false; m.renderOrder = k ? 8 : 1; m.frustumCulled = false; m.userData.list = null; scene.add(m); cot.mesh[k] = m;
+  }
+  cot.cap = cap;
+}
+const _q = new THREE.Quaternion(), _eu = new THREE.Euler(), _m4 = new THREE.Matrix4(), _fr = new THREE.Frustum(), _pm = new THREE.Matrix4(), _sp = new THREE.Sphere(), _cz = new THREE.Vector3();
+function cotPush(p, s, ry, seed) {
+  if (cot.n >= cot.cap) cotGrow();
+  const i = cot.n++; _q.setFromEuler(_eu.set(0, ry, 0));
+  cot.p[i] = p; cot.seed[i] = seed;
+  const r = Math.max(s.x, s.y, s.z) * blobGeo.boundingSphere.radius; cot.rad[0][i] = r; cot.rad[1][i] = r * 1.35;
+  cot.mat[0][i] = _m4.compose(p, _q, s).elements.slice(); cot.mat[1][i] = _m4.compose(p, _q, s.clone().multiplyScalar(1.35)).elements.slice();
+}
 function addCotton(c, rc) {
-  const seed = Math.random() * 50, out = [];
+  const seed = Math.random() * 50;
   for (let j = 0; j < 2; j++) {
     const o = j ? new THREE.Vector3(Math.random() - 0.5, Math.random() * 0.3 - 0.1, Math.random() - 0.5).multiplyScalar(rc * 0.8) : new THREE.Vector3(), sc = rc * (j ? 0.6 + Math.random() * 0.2 : 0.95);
-    const inner = new THREE.Mesh(blobGeo, cottonMat(0, seed + j * 7)); inner.position.copy(c).add(o); inner.scale.set(sc * (0.9 + 0.5 * Math.random()), sc * (0.75 + 0.3 * Math.random()), sc * (0.9 + 0.5 * Math.random())); inner.rotation.y = Math.random() * 6.28; inner.renderOrder = 1;
-    const soft = new THREE.Mesh(blobGeo, cottonMat(1, seed + j * 7)); soft.position.copy(inner.position); soft.scale.copy(inner.scale).multiplyScalar(1.35); soft.rotation.copy(inner.rotation); soft.renderOrder = 8;
-    scene.add(inner, soft); out.push(inner, soft);
+    const p = c.clone().add(o), s = new THREE.Vector3(sc * (0.9 + 0.5 * Math.random()), sc * (0.75 + 0.3 * Math.random()), sc * (0.9 + 0.5 * Math.random()));
+    cotPush(p, s, Math.random() * 6.28, seed + j * 7);
   }
-  return out;
+}
+// 描く前に毎回：画面に入る塊だけを、three が別々の Mesh を並べていたときと同じ順（中身は手前から、ふちは奥から）で詰める。並びが変わったときだけ送り直す
+function cotSync(cam) {
+  if (!cot.cap) return;
+  cam.updateMatrixWorld(); _pm.multiplyMatrices(cam.projectionMatrix, cam.matrixWorldInverse); _fr.setFromProjectionMatrix(_pm);
+  for (let i = 0; i < cot.n; i++) cot.z[i] = _cz.copy(cot.p[i]).applyMatrix4(_pm).z;
+  for (let k = 0; k < 2; k++) {
+    const m = cot.mesh[k], list = [];
+    for (let i = 0; i < cot.n; i++) { _sp.center.copy(cot.p[i]); _sp.radius = cot.rad[k][i]; if (_fr.intersectsSphere(_sp)) list.push(i); }
+    list.sort(k ? (a, b) => cot.z[b] - cot.z[a] || a - b : (a, b) => cot.z[a] - cot.z[b] || a - b);
+    const last = m.userData.list;
+    if (!last || last.length !== list.length || list.some((v, j) => v !== last[j])) {
+      const M = m.instanceMatrix, S = m.geometry.attributes.aSeed;
+      list.forEach((b, j) => { M.array.set(cot.mat[k][b], j * 16); S.array[j] = cot.seed[b]; });
+      if (list.length) { markRange(M, 0, list.length * 16); markRange(S, 0, list.length); }
+      m.count = list.length; m.userData.list = list;
+    }
+    m.visible = pileVis && m.count > 0;
+  }
 }
 function updateFlying(dt) {
   for (let i = flying.length - 1; i >= 0; i--) {
@@ -461,13 +538,35 @@ function updateFlying(dt) {
       const TA = g.attributes.aTan.array, RT = g.attributes.aRT.array;
       for (let s = 0; s < g.userData.N; s++) { const cr = Math.round((0.8 + Math.random() * 0.2) * 127); /* 毛玉のふちの毛も白寄りに */ for (let v = s * PTS * 2; v < (s + 1) * PTS * 2; v++) { TA[v * 4 + 3] = cr; RT[v] = 2 + (RT[v] % 1); } }
       g.attributes.aRT.needsUpdate = true;
-      f.mesh.renderOrder = 9; f.mesh.material.dispose(); f.mesh.material = pileMat; pile.push(f.mesh, ...addCotton(f.c, f.rc)); flying.splice(i, 1); ballVolTarget += f.addV; sfx.puff(); }
+      pileAdd(g); scene.remove(f.mesh); g.dispose(); addCotton(f.c, f.rc); flying.splice(i, 1); ballVolTarget += f.addV; sfx.puff(); }
   }
+}
+// ---- 毛玉に着いた房は、1つの大きなジオメトリに書き足す（何回抜いても描くのは1回。2026-12-01 軽量化。前は房ごとに Mesh が残っていた）
+// 前も房はどれも原点にあり、three は作った順に描いていたので、書き足した順に描けば重なり方も同じ
+const PILE_AT = [['position', 3, Float32Array, false], ['aTan', 4, Int8Array, true], ['aNrm', 4, Int8Array, true], ['aTS', 1, Float32Array, false], ['aRT', 1, Float32Array, false], ['aK', 1, Uint8Array, true], ['aAlive', 1, Uint8Array, true]];
+const pileR = { mesh: null, nv: 0, ni: 0 };
+function pileGeo(capS, old) {   // capS：毛の本数の上限。old があれば中身を写す
+  const g = new THREE.BufferGeometry();
+  for (const [k, n, A, norm] of PILE_AT) { const a = new A(capS * PTS * 2 * n); if (old) a.set(old.attributes[k].array.subarray(0, pileR.nv * n)); g.setAttribute(k, new THREE.BufferAttribute(a, n, norm)); }
+  const ix = new Uint32Array(capS * (PTS - 1) * 6); if (old) ix.set(old.index.array.subarray(0, pileR.ni)); g.setIndex(new THREE.BufferAttribute(ix, 1));
+  g.setDrawRange(0, pileR.ni); g.userData.capS = capS;
+  return g;
+}
+function pileAdd(src) {
+  const nv = src.attributes.position.count, ni = src.index.count;
+  if (!pileR.mesh) { pileR.mesh = new THREE.Mesh(pileGeo(4096), pileMat); pileR.mesh.renderOrder = 9; pileR.mesh.frustumCulled = false; scene.add(pileR.mesh); }
+  let g = pileR.mesh.geometry, grown = false;
+  const needS = (pileR.nv + nv) / (PTS * 2);
+  if (needS > g.userData.capS) { let c = g.userData.capS; while (c < needS) c *= 2; const ng = pileGeo(c, g); g.dispose(); pileR.mesh.geometry = g = ng; grown = true; }
+  for (const [k, n] of PILE_AT) { const a = g.attributes[k]; a.array.set(src.attributes[k].array, pileR.nv * n); if (!grown) markRange(a, pileR.nv * n, (pileR.nv + nv) * n); }
+  const ix = g.index, sa = src.index.array; for (let j = 0; j < ni; j++) ix.array[pileR.ni + j] = sa[j] + pileR.nv;
+  if (!grown) markRange(ix, pileR.ni, pileR.ni + ni);
+  pileR.nv += nv; pileR.ni += ni; g.setDrawRange(0, pileR.ni); pileR.mesh.visible = pileVis;
 }
 
 // ---- 毛玉：抜いた房をそのまま積み重ねてふくらませる
 const pileMat = new THREE.ShaderMaterial({ uniforms: Object.assign({}, U, { uW0: { value: P.w0 * 2.2 }, uSun: { value: 0.7 }, uSpec: { value: 0.1 }, uOpac: { value: 1.1 } }), vertexShader: VS, fragmentShader: FS, transparent: true, depthWrite: false, side: THREE.DoubleSide });
-const pile = []; let pileV = 0, ballVolShown = 0, ballVolTarget = 0, ballR = 0.006;
+let pileVis = true, pileV = 0, ballVolShown = 0, ballVolTarget = 0, ballR = 0.006;
 const ballShadow = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), new THREE.MeshBasicMaterial({ map: shTex, transparent: true, depthWrite: false })); ballShadow.rotation.x = -Math.PI / 2; scene.add(ballShadow);
 function ballPos(r) { return new THREE.Vector3(-0.12 - r * 0.6, r, -0.42 - r * 1.9); }   // 大きくなるほど犬から離す（回したときに犬を隠さないように）
 function updateBall(dt) {
@@ -610,7 +709,8 @@ function camUpdate(dt) {
   }
   setFade(pileU.uFade.value + ((k > 0.25 ? 0 : 1) - pileU.uFade.value) * Math.min(1, dt * 8));   // 隠すときは完全に消す
 }
-function setFade(f) { pileU.uFade.value = f; pileMat.uniforms.uOpac.value = 1.1 * f; ballShadow.material.opacity = f; pile.forEach(m => { m.visible = f > 0.01; }); }
+function setFade(f) { pileU.uFade.value = f; pileMat.uniforms.uOpac.value = 1.1 * f; ballShadow.material.opacity = f;
+  pileVis = f > 0.01; if (pileR.mesh) pileR.mesh.visible = pileVis && pileR.ni > 0; for (const m of cot.mesh) if (m) m.visible = pileVis && m.count > 0; }
 // ---- 怒る前のサイン
 const tg0 = { p: tongue.position.clone(), s: tongue.scale.clone() };
 // 怒った顔：目を細めて目じりを上げる、歯をむく
@@ -672,7 +772,7 @@ function tells(dt) {
 }
 
 // ---- ループ
-let last = performance.now();
+let last = performance.now(); const hudS = { t: '', d: '' };
 function loop(now) {
   const dt = Math.min(0.05, (now - last) / 1000); last = now; tNow += dt;
   if (state === 'play' || state === 'title') {
@@ -689,8 +789,9 @@ function loop(now) {
     else if (pull) idleT = 0; else { idleT += dt; if (idleT > 0.6) anger = Math.max(irrit, anger - G.decay * dt); }
     anger = Math.max(anger, irrit);
     const dia = ballVolShown > 0 ? Math.cbrt(3 * ballVolShown / (4 * Math.PI)) * 200 : 0;
-    const tl = Math.max(0, Math.ceil(timeLeft - bonusHold)); $('timer').textContent = TX.hudTime(tl); $('timer').classList.toggle('low', tl <= 10);
-    $('dia').textContent = TX.hudDia(dia.toFixed(1));
+    const tl = Math.max(0, Math.ceil(timeLeft - bonusHold)), ts = TX.hudTime(tl), ds = TX.hudDia(dia.toFixed(1));   // 文字が変わったときだけ書く
+    if (ts !== hudS.t) { hudS.t = ts; $('timer').textContent = ts; $('timer').classList.toggle('low', tl <= 10); }
+    if (ds !== hudS.d) { hudS.d = ds; $('dia').textContent = ds; }
     if (G.showMeter) { $('meter').firstChild.style.width = Math.min(100, anger * 100) + '%'; $('mFloor').style.left = Math.min(100, irrit * 100) + '%'; }
   }
   if ((state === 'gau' || state === 'timeup') && performance.now() - gauT > 1600) showResult();
@@ -701,7 +802,7 @@ function loop(now) {
   }
   tells(dt); updateFloaters(dt); updateBall(dt); updateFlying(dt); updateParts(dt); camUpdate(dt); updateHand(dt);
   for (const g of strandGeos) g.setDrawRange(0, Math.floor(g.userData.N * P.strands) * (PTS - 1) * 6);
-  renderer.render(scene, camera);
+  cotSync(camera); renderer.render(scene, camera);
   requestAnimationFrame(loop);
 }
 function startGau() {
@@ -745,7 +846,7 @@ function makeShot() {
   const keepRot = headP.rotation.clone(); dog.updateMatrixWorld();
   const cl = dog.worldToLocal(cam.position.clone()).sub(new THREE.Vector3().fromArray(META.hpos));
   headP.rotation.set(0, Math.max(-1.5, Math.min(1.5, Math.atan2(-cl.z, cl.x))) * (mad ? 1 : 0.8), Math.max(-0.3, Math.min(0.5, Math.atan2(cl.y, Math.hypot(cl.x, cl.z)))) - (mad ? 0.12 : 0.05));
-  const keepPx = U.uPx.value, keepF = pileU.uFade.value, keepH = hand.g.visible; U.uPx.value = 2 * Math.tan(cam.fov * Math.PI / 360) / H; setFade(1); hand.g.visible = false;
+  const keepPx = U.uPx.value, keepF = pileU.uFade.value, keepH = hand.g.visible; U.uPx.value = 2 * Math.tan(cam.fov * Math.PI / 360) / H; setFade(1); hand.g.visible = false; cotSync(cam);
   renderer.setRenderTarget(rt); renderer.render(scene, cam); renderer.setRenderTarget(null); U.uPx.value = keepPx; headP.rotation.copy(keepRot); setFade(keepF); hand.g.visible = keepH;
   const buf = new Uint8Array(W * H * 4); renderer.readRenderTargetPixels(rt, 0, 0, W, H, buf); rt.dispose();
   const c = document.createElement('canvas'); c.width = W; c.height = H; const g = c.getContext('2d'), img = g.createImageData(W, H);
@@ -789,10 +890,12 @@ async function uploadShare() {
 }
 function reset() {
   for (const P_ of PARTS) {
-    for (const g of [P_.p.ug, P_.p.gg]) { g.attributes.aAlive.array.fill(255); g.attributes.aAlive.needsUpdate = true; }
+    for (const g of [P_.p.ug, P_.p.gg]) { const a = g.attributes.aAlive; a.array.fill(255); markRange(a, 0, a.array.length); }
     const bd = P_.p.base.geometry.attributes.aDens.array; bd.fill(1); P_.p.base.geometry.attributes.aDens.needsUpdate = true;
   }
-  for (const m of [...flying.map(f => f.mesh), ...pile]) { scene.remove(m); if (m.geometry !== blobGeo) m.geometry.dispose(); if (m.material !== pileMat) m.material.dispose(); if (m.geometry === blobGeo) {} } flying.length = 0; pile.length = 0; pileV = 0;
+  for (const f of flying) { scene.remove(f.mesh); f.mesh.geometry.dispose(); } flying.length = 0; pileV = 0;   // 飛んでいる房の材質は flyMat（共有）
+  pileR.nv = pileR.ni = 0; if (pileR.mesh) pileR.mesh.geometry.setDrawRange(0, 0);
+  cot.n = 0; for (const m of cot.mesh) if (m) { m.count = 0; m.visible = false; m.userData.list = null; }
   shellU.uShellL.value = P.shellL; anger = 0; irrit = 0; plucks = 0; idleT = 0; ballVolTarget = 0; ballVolShown = 0; pull = null; hand.on = false; hand.vis = 0; hand.open = 1; timeLeft = G.time; bonusHold = 0; flT = 2.5; endBy = 'gau'; headYaw = 0; headPitch = 0; zoomU = 1; angry = 0;
   for (let i = parts.length - 1; i >= 0; i--) if (parts[i].kind !== 'dust') parts.splice(i, 1);
   while (floaters.length) removeFloater(floaters[0], false);
