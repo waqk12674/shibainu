@@ -603,9 +603,11 @@ function updateParts(dt) {
 }
 
 // ---- 音（すべて合成）
-let AC = null, muted = LS.get('shiba_muted', false), growl = null;
+let AC = null, muted = LS.get('shiba_muted', false), growl = null, soundHold = false;
+// リワード動画の間は音を止める（showReward。2026-12-02）。holdSound(false) で戻す（途中で閉じた・動画が出なかった・5秒の逃げ道で先へ進んだとき・begin）
+function holdSound(on) { soundHold = on; if (AC) try { (on ? AC.suspend() : AC.resume()).catch(() => {}); } catch (e) {} }
 function audioInit() {
-  if (AC) { AC.resume(); return; }
+  if (AC) { if (!soundHold) AC.resume(); return; }   // 動画の間（soundHold）は戻さない
   try { AC = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) { return; }
   const master = AC.createGain(); master.gain.value = muted ? 0 : 0.8; master.connect(AC.destination); AC.master = master;
   const nb = AC.createBuffer(1, AC.sampleRate, AC.sampleRate), d = nb.getChannelData(0); for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1; AC.noise = nb;
@@ -832,6 +834,7 @@ function showResult() {
   lastRec = { score: Math.round(dia * 10), plucks, secs: Math.round((performance.now() - playT0) / 100) / 10 }; rkSent = false; rankOpen(false); shareId = null;
   try { makeShot(); } catch (e) { console.warn(e); }
   $('res').classList.remove('hide');
+  syncAgain();   // 動画リワードの回なら「もう一度」を2行に（initReward）
 }
 // 結果の画像：犬と毛玉の絵だけ（数字と称号は画像の下に文字で出す。2026-11-22 運営者）
 const SHOT = { zoom: 0.9, lift: 0.045 };   // 結果の絵の寄り具合（1 = 犬と毛玉がちょうど入る距離）と、絵を下へ寄せる量
@@ -902,6 +905,7 @@ function reset() {
 }
 let shareText = '', lastRec = null, rkSent = false, playT0 = 0;
 function begin() {
+  if (rw.showing || soundHold) { rw.showing = 0; holdSound(false); }   // リワード動画の間にほかの経路で始めても、音を止めたままにしない
   if (state === 'result') ga('game_retry');
   gaStarted = false; playT0 = performance.now();
   audioInit(); reset(); state = 'play'; az = -0.72; el = 0.48;
@@ -909,7 +913,7 @@ function begin() {
   $('meter').classList.toggle('hide', !G.showMeter);
   flash(TX.tut);
 }
-$('go').onclick = begin; $('again').onclick = begin;
+$('go').onclick = begin; $('again').onclick = onAgain;   // onAgain：動画リワードの回は動画を出す。ほかの回は今までどおり begin（下の「リワード動画」）
 addEventListener('wheel', e => { zoomU = Math.max(0.45, Math.min(1.2, zoomU * (1 + e.deltaY * 0.001))); }, { passive: true });
 // 押した直後に空のタブを開いてから投稿画面へ移す（ポップアップを止められないように）。画像を送れなかったら、ゲームの URL で投稿画面を開く
 // 共有ページの URL は waqk.jp では https://waqk.jp/shibainu/s/<id>、試験用のアドレス・手元ではそのアドレスの /s/<id>
@@ -929,6 +933,8 @@ $('langStart').onclick = $('langBtn').onclick = () => setLang(LANG === 'ja' ? 'e
 const API = 'api/scores';
 const PLAYER = (() => { let p = LS.get('shiba_player', ''); if (!/^[A-Za-z0-9-]{8,40}$/.test(p)) { p = crypto.randomUUID ? crypto.randomUUID() : String(Date.now()) + '-' + Math.random().toString(36).slice(2, 10); LS.set('shiba_player', p); } return p; })();
 let board = null, boardT = 0, rkTab = 'all';
+// リワード動画を見終わって読み直したときは、取得済みのランキングを sessionStorage の shiba_board から戻す（読み直しで API を呼ばない。boardT（dayStart）も戻すので24時間の扱いは同じ。reload で置く）
+try { const s = JSON.parse(sessionStorage.getItem('shiba_board') || 'null'); sessionStorage.removeItem('shiba_board'); if (s && s.b) { board = s.b; boardT = s.t || 0; } } catch (e) {}
 $('rkName').value = LS.get('shiba_name', '');
 function rankOpen(open) {
   $('rankBox').classList.toggle('hide', !open);
@@ -967,16 +973,21 @@ $('rkForm').onsubmit = ev => {
 $('rkCfNo').onclick = () => rkCf.close();
 rkCf.addEventListener('close', () => { if (rkCf.returnValue !== 'yes') $('rkName').focus(); rkCf.returnValue = ''; });
 $('rkCfYes').onclick = () => { rkCf.close('yes'); sendRank($('rkName').value.trim()); };
+// 登録を送っている間（リワード動画を見終わったあとの読み直しは、送り終わるまで5秒まで待つ。reload の afterSend）
+let rankSending = false;
 async function sendRank(name) {
   if (!lastRec || rkSent) return;
+  rankSending = true;
   try {
-    const r = await fetch(API, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(Object.assign({ player: PLAYER, name }, lastRec)) });
+    // keepalive：読み直しが5秒の待ちを超えても、送った登録は最後まで届ける（応答は受け取れないが、記録は残る）
+    const r = await fetch(API, { method: 'POST', keepalive: true, headers: { 'content-type': 'application/json' }, body: JSON.stringify(Object.assign({ player: PLAYER, name }, lastRec)) });
     const j = await r.json().catch(() => ({}));
     if (r.status === 400 && j.error === 'ng_name') { $('rkErr').textContent = TX.ng; return; }   // 記録は残したまま、名前を直して登録し直せる
     if (r.status === 429) { $('rkErr').textContent = TX.tooFast; return; }
     if (!r.ok) throw 0;
     rkSent = true; LS.set('shiba_name', name); $('rkForm').classList.add('hide'); $('rkErr').textContent = TX.done; setBoard(j);
   } catch (e) { $('rkErr').textContent = TX.netErr; }
+  finally { rankSending = false; }
 }
 $('snd').classList.toggle('off', muted);
 $('snd').onclick = () => { muted = !muted; LS.set('shiba_muted', muted); $('snd').classList.toggle('off', muted); if (AC) AC.master.gain.value = muted ? 0 : 0.8; };
@@ -1040,12 +1051,17 @@ function showGenieeOverlay() {
   const pc = innerWidth - 16 >= 728;
   if (ADS[pc ? 'provider_pc' : 'provider_sp'] !== 'geniee') return;
   ADS.geniee = true;
-  const frag = (html) => document.createRange().createContextualFragment(html);
-  const body = frag(pc ? GENIEE_PC_OVERLAY : GENIEE_SP_OVERLAY), div = body.querySelector('[data-cptid]');
-  const head = frag(GENIEE_HEAD);
-  head.querySelector('script[src*="cpt.geniee.jp"]').addEventListener('error', () => { ADS.failed = true; div.remove(); });
-  if (!document.querySelector('script[src*="cpt.geniee.jp"]')) document.head.append(head);
+  const body = gFrag(pc ? GENIEE_PC_OVERLAY : GENIEE_SP_OVERLAY), div = body.querySelector('[data-cptid]');
+  genieeHead().addEventListener('error', () => { ADS.failed = true; div.remove(); });
   document.body.append(body);
+}
+// ジーニーの head タグ（wrapper.min.js）は1ページに1回だけ入れる。オーバーレイとリワード動画（initReward）で共有する（2026-12-02）。戻り値は wrapper.min.js の script 要素
+const gFrag = (html) => document.createRange().createContextualFragment(html);
+let genieeScript = null;
+function genieeHead() {
+  if (!genieeScript) genieeScript = document.querySelector('script[src*="cpt.geniee.jp"]');
+  if (!genieeScript) { const head = gFrag(GENIEE_HEAD); genieeScript = head.querySelector('script[src*="cpt.geniee.jp"]'); document.head.append(head); }
+  return genieeScript;
 }
 { // 広告の余白の高さを --adB に（余白が足されたら、その大きさの変化も追う）
   const ro = new ResizeObserver(es => { for (const e of es) document.documentElement.style.setProperty('--adB', Math.round(e.target.getBoundingClientRect().height) + 'px'); });
@@ -1053,7 +1069,81 @@ function showGenieeOverlay() {
   new MutationObserver(watch).observe(document.body, { childList: true }); watch();
 }
 showGenieeOverlay();
+// ---- リワード動画（ジーニーの WEB 動画リワード。2026-12-02 運営者、設定は head の ADS.reward・ADS.rewardEvery。手本は man-on-the-rock・corn）
+// ページを開いたときに1本読み（loadAllParallely）、ADS.rewardEvery 回目の「もう一度」ごとに、読めている（loaded）ときだけ「もう一度」を2行（#again.reward「(5秒広告を表示)」）にする。
+// 押すと動画を出し（display）、見終わって閉じたら（closed の isRewarded か rewarded）数えて読み直し、開始画面を出さずにすぐ begin()（shiba_autostart。ふつうの「もう一度」と同じ始まり方。次の動画は読み直したページで読む）。
+// ふつうの回は今までどおり begin（ページの中ですぐ次のプレイ）。ランキングは sessionStorage の shiba_board で持ち越す（読み直しで API を呼ばない）。
+// 登録を送っている間（rankSending）は送り終わるまで（5秒まで）読み直さない（afterSend。登録の POST は keepalive）。
+// 途中で閉じたら retry() で読み直し、結果画面のまま（数えない）。読めない（timeout・スクリプトが読めない）回・動画を出さない回は今までどおりの「もう一度」で、広告がなくても遊べなくはしない。
+// 動画を出してから5秒たっても閉じた知らせがなく、もう一度押されたら、音を戻してそのまま始める（5秒以内は何もしない。あとから閉じた知らせが来ても読み直さない）。動画の間は効果音を止める（holdSound）。
+// 手元・?debug=1・?adtest=1（ADS.dry）、?noads=1・Cookie・waqk.jp 以外（ADS.reward が false）では読まない。GA4 に reward_show・reward_done・reward_close・reward_timeout
+const rw = { ready: false, showing: 0, granted: false, leaving: false };
+// 始めた「もう一度」の数（見終わったあとは読み直すので、タブを閉じるまで sessionStorage の shiba_retry_n で数える。途中で閉じた押し方は数えない）
+let retryN = 0;
+try { retryN = +sessionStorage.getItem('shiba_retry_n') || 0; } catch (e) {}
+function countRetry() { retryN++; try { sessionStorage.setItem('shiba_retry_n', String(retryN)); } catch (e) {} }
+function rewardTurn() { return rw.ready && !rw.showing && (retryN + 1) % Math.max(1, ADS.rewardEvery || 1) === 0; }
+function syncAgain() { $('again').classList.toggle('reward', rewardTurn()); }
+const gnReward = (fn) => { window.gn_wrapper_queue = window.gn_wrapper_queue ?? []; window.gn_wrapper_queue.push(() => window.gnsrwdmod.cmd.push(fn)); };
+const afterSend = (fn, t0 = Date.now()) => (rankSending && Date.now() - t0 < 5000 ? setTimeout(() => afterSend(fn, t0), 100) : fn());
+// 結果画面の「もう一度」。動画を出さない回は今までどおり begin（begin が game_retry を送る）
+function onAgain() {
+  if (state !== 'result' || rw.leaving) return;
+  if (rewardTurn()) { showReward(); return; }   // 動画リワードの回。見終わって閉じたら数えて読み直し（initReward の closed）
+  if (rw.showing && performance.now() - rw.showing < 5000) return;   // 動画を出した直後は重ねて押さない
+  if (rw.showing) { rw.showing = 0; holdSound(false); }   // 出してから5秒たっても閉じた知らせがない（動画が出なかった）ときは、音を戻してそのまま始める
+  countRetry();
+  begin();
+}
+// 見終わったあとの読み直し：登録の送信を待ってから、すぐ始める印と取得済みのランキングを置いて読み直す（起動時の shiba_autostart・shiba_board）
+function reload() {
+  rw.leaving = true;
+  afterSend(() => {
+    try { sessionStorage.setItem('shiba_autostart', '1'); if (board) sessionStorage.setItem('shiba_board', JSON.stringify({ b: board, t: boardT })); } catch (e) {}
+    location.reload();
+  });
+}
+function initReward() {
+  if (!ADS.reward || ADS.dry || ADS.failed) return;
+  genieeHead().addEventListener('error', () => { rw.ready = false; syncAgain(); });
+  gnReward(() => window.gnsrwdmod.loadAllParallely({
+    rewarded: () => { rw.granted = true; },
+    loaded: () => { rw.ready = true; syncAgain(); },
+    closed: (payload) => {
+      const wasShowing = rw.showing; rw.showing = 0;
+      if (payload?.isRewarded || rw.granted) {
+        ga('reward_done');
+        // 5秒の逃げ道で先に次のプレイを始めていたら、読み直さない（数はもう数えた）
+        if (!wasShowing || state !== 'result') { holdSound(false); return; }
+        rw.leaving = true;
+        // イベントの中で直接ページを移さない（ジーニーの注意書き）
+        setTimeout(() => { countRetry(); ga('game_retry', { via: 'reward' }); reload(); }, 0);
+      } else {
+        ga('reward_close');
+        holdSound(false);
+        syncAgain();
+        window.gnsrwdmod.retry();
+      }
+    },
+    timeout: () => { rw.ready = false; syncAgain(); ga('reward_timeout'); },
+  }));
+}
+function showReward() {
+  rw.showing = performance.now(); rw.granted = false; rw.ready = false; syncAgain();
+  holdSound(true);   // 動画の音と重ねない（見終わったら読み直す。途中で閉じたら closed で戻す）
+  ga('reward_show');
+  gnReward(() => window.gnsrwdmod.display());
+}
+initReward();
 $('load').remove(); requestAnimationFrame(loop);
 const go = $('go'); go.disabled = false; go.textContent = TX.start;
 { const rk = LS.get('shiba_rank2', []); if (rk.length) $('best').textContent = TX.best(rk[0].d, rk[0].h); }
+// リワード動画を見終わって読み直したとき：印を消してから、開始画面を飛ばして begin()（ふつうの「もう一度」と同じ始まり方。game_retry は読み直す前に送った）
+// 音は自動では鳴らせないので、最初に画面を押したときに鳴り始める（毛をつまんだときの audioInit と同じ）
+{
+  let auto = null;
+  try { auto = sessionStorage.getItem('shiba_autostart'); sessionStorage.removeItem('shiba_autostart'); } catch (e) {}
+  if (auto) { begin(); addEventListener('pointerdown', () => audioInit(), { once: true, capture: true }); }
+  document.documentElement.classList.remove('autostart');   // head で隠した開始画面を戻す（begin で #start は hide になっている）
+}
 }
