@@ -1070,29 +1070,33 @@ function genieeHead() {
 }
 showGenieeOverlay();
 // ---- リワード動画（ジーニーの WEB 動画リワード。2026-12-02 運営者、設定は head の ADS.reward・ADS.rewardEvery。手本は man-on-the-rock・corn）
-// ページを開いたときに1本読み（loadAllParallely）、ADS.rewardEvery 回目の「もう一度」ごとに、読めている（loaded）ときだけ「もう一度」を2行（#again.reward「(5秒広告を表示)」）にする。
-// 押すと動画を出し（display）、見終わって閉じたら（closed の isRewarded か rewarded）数えて読み直し、開始画面を出さずにすぐ begin()（shiba_autostart。ふつうの「もう一度」と同じ始まり方。次の動画は読み直したページで読む）。
-// ふつうの回は今までどおり begin（ページの中ですぐ次のプレイ）。ランキングは sessionStorage の shiba_board で持ち越す（読み直しで API を呼ばない）。
+// ページを開いたときに1本読み（loadAllParallely）、動画を出す回（rewardTurn）で読めている（loaded）ときだけ「もう一度」を2行（#again.reward「(5秒広告を表示)」）にする。
+// 動画を出す回：前に動画を見終わってから、ふつうの「もう一度」を ADS.rewardEvery - 1 回以上押したあと（3 なら3回目）。
+// その回に読めていなければふつうの回にし、次の「もう一度」に持ち越す（4回目以降に読めていればその回に出す。2026-12-08）。
+// 押すと動画を出し（display）、見終わって閉じたら（closed の isRewarded か rewarded）数を0に戻して読み直し、開始画面を出さずにすぐ begin()（shiba_autostart。ふつうの「もう一度」と同じ始まり方。次の動画は読み直したページで読む）。
+// ふつうの回は今までどおり数を1つ増やして begin（ページの中ですぐ次のプレイ）。ランキングは sessionStorage の shiba_board で持ち越す（読み直しで API を呼ばない）。
 // 登録を送っている間（rankSending）は送り終わるまで（5秒まで）読み直さない（afterSend。登録の POST は keepalive）。
-// 途中で閉じたら retry() で読み直し、結果画面のまま（数えない）。読めない（timeout・スクリプトが読めない）回・動画を出さない回は今までどおりの「もう一度」で、広告がなくても遊べなくはしない。
+// 途中で閉じたら retry() で読み直し、結果画面のまま（数は変えず、次に押したときも動画の回）。読めない（timeout・スクリプトが読めない）回・動画を出さない回は今までどおりの「もう一度」で、広告がなくても遊べなくはしない。
 // 動画を出してから5秒たっても閉じた知らせがなく、もう一度押されたら、音を戻してそのまま始める（5秒以内は何もしない。あとから閉じた知らせが来ても読み直さない）。動画の間は効果音を止める（holdSound）。
+// 読み込みが時間切れ（timeout）になったら、20秒・60秒・180秒後に retry() で読み直す（1ページで最大3回。タブが表に出ているときだけ。rwRetry）。
 // 手元・?debug=1・?adtest=1（ADS.dry）、?noads=1・Cookie・waqk.jp 以外（ADS.reward が false）では読まない。GA4 に reward_show・reward_done・reward_close・reward_timeout
-const rw = { ready: false, showing: 0, granted: false, leaving: false };
-// 始めた「もう一度」の数（見終わったあとは読み直すので、タブを閉じるまで sessionStorage の shiba_retry_n で数える。途中で閉じた押し方は数えない）
+// reward_loaded・reward_timeout に n（0 が最初の読み込み、1〜3 が何回目の読み直しのあとか）。ジーニーの head タグが読めなかったら reward_error。
+const rw = { ready: false, showing: 0, granted: false, leaving: false, n: 0, timer: 0, wait: false };
+// shiba_retry_n：前に動画を見終わってから、ふつうの「もう一度」を押した回数（タブを閉じるまで。読み直しをまたいで持ち越す）
 let retryN = 0;
 try { retryN = +sessionStorage.getItem('shiba_retry_n') || 0; } catch (e) {}
-function countRetry() { retryN++; try { sessionStorage.setItem('shiba_retry_n', String(retryN)); } catch (e) {} }
-function rewardTurn() { return rw.ready && !rw.showing && (retryN + 1) % Math.max(1, ADS.rewardEvery || 1) === 0; }
+function setRetry(n) { retryN = n; try { sessionStorage.setItem('shiba_retry_n', String(retryN)); } catch (e) {} }
+function rewardTurn() { return rw.ready && !rw.showing && retryN >= Math.max(1, ADS.rewardEvery || 1) - 1; }
 function syncAgain() { $('again').classList.toggle('reward', rewardTurn()); }
 const gnReward = (fn) => { window.gn_wrapper_queue = window.gn_wrapper_queue ?? []; window.gn_wrapper_queue.push(() => window.gnsrwdmod.cmd.push(fn)); };
 const afterSend = (fn, t0 = Date.now()) => (rankSending && Date.now() - t0 < 5000 ? setTimeout(() => afterSend(fn, t0), 100) : fn());
 // 結果画面の「もう一度」。動画を出さない回は今までどおり begin（begin が game_retry を送る）
 function onAgain() {
   if (state !== 'result' || rw.leaving) return;
-  if (rewardTurn()) { showReward(); return; }   // 動画リワードの回。見終わって閉じたら数えて読み直し（initReward の closed）
+  if (rewardTurn()) { showReward(); return; }   // 動画リワードの回。見終わって閉じたら数を0に戻して読み直し（initReward の closed）
   if (rw.showing && performance.now() - rw.showing < 5000) return;   // 動画を出した直後は重ねて押さない
   if (rw.showing) { rw.showing = 0; holdSound(false); }   // 出してから5秒たっても閉じた知らせがない（動画が出なかった）ときは、音を戻してそのまま始める
-  countRetry();
+  setRetry(retryN + 1);
   begin();
 }
 // 見終わったあとの読み直し：登録の送信を待ってから、すぐ始める印と取得済みのランキングを置いて読み直す（起動時の shiba_autostart・shiba_board）
@@ -1105,10 +1109,11 @@ function reload() {
 }
 function initReward() {
   if (!ADS.reward || ADS.dry || ADS.failed) return;
-  genieeHead().addEventListener('error', () => { rw.ready = false; syncAgain(); });
+  genieeHead().addEventListener('error', () => { rw.ready = false; syncAgain(); ga('reward_error'); });
+  document.addEventListener('visibilitychange', rwRetry);
   gnReward(() => window.gnsrwdmod.loadAllParallely({
     rewarded: () => { rw.granted = true; },
-    loaded: () => { rw.ready = true; syncAgain(); },
+    loaded: () => { rw.ready = true; syncAgain(); ga('reward_loaded', { n: rw.n }); },
     closed: (payload) => {
       const wasShowing = rw.showing; rw.showing = 0;
       if (payload?.isRewarded || rw.granted) {
@@ -1117,7 +1122,7 @@ function initReward() {
         if (!wasShowing || state !== 'result') { holdSound(false); return; }
         rw.leaving = true;
         // イベントの中で直接ページを移さない（ジーニーの注意書き）
-        setTimeout(() => { countRetry(); ga('game_retry', { via: 'reward' }); reload(); }, 0);
+        setTimeout(() => { setRetry(0); ga('game_retry', { via: 'reward' }); reload(); }, 0);
       } else {
         ga('reward_close');
         holdSound(false);
@@ -1125,8 +1130,21 @@ function initReward() {
         window.gnsrwdmod.retry();
       }
     },
-    timeout: () => { rw.ready = false; syncAgain(); ga('reward_timeout'); },
+    timeout: () => { rw.ready = false; syncAgain(); ga('reward_timeout', { n: rw.n }); rwSchedule(); },
   }));
+}
+// 時間切れのあとの読み直し：RW_WAIT[rw.n] 秒後に rwRetry。1ページで最大3回（4回目は読まない）
+const RW_WAIT = [20, 60, 180];
+function rwSchedule() {
+  if (rw.timer || rw.wait || rw.n >= RW_WAIT.length) return;
+  rw.timer = setTimeout(() => { rw.timer = 0; rw.wait = true; rwRetry(); }, RW_WAIT[rw.n] * 1000);
+}
+function rwRetry() {
+  if (!rw.wait || rw.leaving) return;
+  if (rw.showing || rw.ready) { rw.wait = false; return; }   // 動画の途中（閉じたあとの retry() に任せる）・もう読めている：読み直さない
+  if (document.visibilityState !== 'visible') return;   // 裏にある間は待ち、表に戻ったとき（visibilitychange）に続ける
+  rw.wait = false; rw.n++;
+  gnReward(() => window.gnsrwdmod.retry());
 }
 function showReward() {
   rw.showing = performance.now(); rw.granted = false; rw.ready = false; syncAgain();

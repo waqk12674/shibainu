@@ -15,7 +15,7 @@ j=d.createElement(s),dl=l!='dataLayer'?'&l='+l:'';j.async=true;j.src=
 var ADS = { enabled: true, provider_pc: 'geniee', provider_sp: 'geniee', banner: true,
   // 結果画面の「もう一度」をジーニーの WEB 動画リワードにする（2026-12-02 運営者。全ゲーム同じ。手本は man-on-the-rock。game_tail.js の initReward）。動画を出す回で動画が読めているときだけ「もう一度（5秒広告を表示）」になる。false で今までの「もう一度」
   reward: true,
-  rewardEvery: 3 };  // 何回目の「もう一度」ごとに動画を出すか（3 なら3回目・6回目…。1 なら毎回）。数はタブを閉じるまで sessionStorage の shiba_retry_n
+  rewardEvery: 3 };  // 何回目の「もう一度」ごとに動画を出すか（3 なら3回目。その回に読めていなければ次の回に持ち越し、見終わったらまた3回目から。1 なら毎回）。数はタブを閉じるまで sessionStorage の shiba_retry_n
 // ?noads=1：何も読まず、何も出さない（Cookie waqk_noads=1 をハブと共通で30日付ける。?noads=0 で消える）
 // ?adtest=1・?debug=1：テスト用の広告がないので、本物を読まない。?adprov=geniee：Cookie があってもそのページだけ出す
 (function () {
