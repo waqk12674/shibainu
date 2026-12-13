@@ -1,8 +1,8 @@
 const SND_SRC = __SND__;
 // ================= 言語（日本語／English） =================
-// 決め方：?lang= → /en/（Worker が <html lang="en"> にする）→ 画面のボタンで選んで保存した言語 → navigator.language。
-// <html lang>・title は書き換えず、<html data-ui-lang> で文言だけ切り替える（共通ルール「言語」）
-const LANG = (() => {
+// 決め方：?lang= → /en/（Worker が <html lang="en"> にする）→ 開始画面の「言語」で選んで保存した言語 → navigator.language。
+// <html lang>・title は書き換えず、<html data-ui-lang> で文言だけ切り替える（共通ルール「言語」）。選び直しても読み直さない（applyLang）
+let LANG = (() => {
   const q = new URLSearchParams(location.search).get('lang');
   if (q === 'ja' || q === 'en') return q;
   if (document.documentElement.lang === 'en') return 'en';
@@ -26,9 +26,15 @@ const STR = {
     best: (d, h) => `Best on this device: ${d}cm fur ball (${h} shibas)`,
     shot: 'Your fur ball and the shiba', ng: "That name can't be used.", needName: 'Enter a name', tooFast: 'Please wait a moment and try again', netErr: "Couldn't connect. Please try again.", done: 'Submitted!', noData: 'No records yet' },
 };
-const TX = STR[LANG];
-for (const el of document.querySelectorAll('[data-ph-en]')) if (LANG === 'en') el.placeholder = el.dataset.phEn;
-const setLang = l => { try { localStorage.setItem('shiba_lang', l); } catch (e) {} const u = new URL(location.href); u.searchParams.delete('lang'); location.replace(u); };
+let TX = STR[LANG];
+const setPh = () => { for (const el of document.querySelectorAll('[data-ph-en]')) { if (el.dataset.phJa == null) el.dataset.phJa = el.placeholder; el.placeholder = LANG === 'en' ? el.dataset.phEn : el.dataset.phJa; } };
+setPh();
+// 開始画面の「言語」ダイアログで選んだとき：画面の文字だけ切り替え、shiba_lang に残す（読み直さない。2026-12-13 運営者決定）
+const applyLang = l => {
+  LANG = l; TX = STR[l]; document.documentElement.dataset.uiLang = l; setPh();
+  try { localStorage.setItem('shiba_lang', l); } catch (e) {}
+  startTexts();
+};
 // ================= 計測（GTM の dataLayer。共通ルール「計測」） =================
 window.dataLayer = window.dataLayer || [];
 const ga = (event, p) => { try { window.dataLayer.push(Object.assign({ event, game_id: 'shibainu' }, p)); } catch (e) {} };
@@ -909,7 +915,9 @@ function begin() {
   if (state === 'result') ga('game_retry');
   gaStarted = false; playT0 = performance.now();
   audioInit(); reset(); state = 'play'; az = -0.72; el = 0.48;
-  ['start', 'res'].forEach(id => $(id).classList.add('hide')); ['arrows', 'hud', 'timer', 'snd', 'langBtn'].forEach(id => $(id).classList.remove('hide'));
+  ['start', 'res'].forEach(id => $(id).classList.add('hide')); ['arrows', 'hud', 'timer', 'snd'].forEach(id => $(id).classList.remove('hide'));
+  if (langDlg.open) langDlg.close();
+  document.body.append($('snd'));   /* プレイ中は「言語」を出さず（開始画面のカードの中に残る）、♪ だけを body へ移して画面の右上に出す（#snd の fixed） */
   $('meter').classList.toggle('hide', !G.showMeter);
   flash(TX.tut);
 }
@@ -928,7 +936,18 @@ $('share').onclick = async () => {
   if (w) { w.opener = null; w.location.href = u; } else window.open(u, '_blank', 'noopener');
   $('share').disabled = false;
 };
-$('langStart').onclick = $('langBtn').onclick = () => setLang(LANG === 'ja' ? 'en' : 'ja');
+// 言語：開始画面の「言語」でダイアログを開いて選ぶ。今の言語に印（aria-current）。暗幕を押しても閉じる
+const langDlg = $('langDlg');
+$('langBtn').onclick = () => {
+  for (const b of langDlg.querySelectorAll('[data-lang]')) b.setAttribute('aria-current', String(b.dataset.lang === LANG));
+  langDlg.showModal();
+};
+langDlg.addEventListener('click', e => {
+  const b = e.target.closest('button');
+  if (!b) { const r = langDlg.getBoundingClientRect(); if (e.target === langDlg && (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom)) langDlg.close(); return; }
+  if (b.dataset.lang && b.dataset.lang !== LANG) applyLang(b.dataset.lang);
+  langDlg.close();
+});
 // ---- 全国ランキング（歴代／デイリーの TOP100。手本は sarumo-kikara・corn）。API はランキングを初めて開いたときと登録のときだけ
 const API = 'api/scores';
 const PLAYER = (() => { let p = LS.get('shiba_player', ''); if (!/^[A-Za-z0-9-]{8,40}$/.test(p)) { p = crypto.randomUUID ? crypto.randomUUID() : String(Date.now()) + '-' + Math.random().toString(36).slice(2, 10); LS.set('shiba_player', p); } return p; })();
@@ -1154,8 +1173,13 @@ function showReward() {
 }
 initReward();
 $('load').remove(); requestAnimationFrame(loop);
-const go = $('go'); go.disabled = false; go.textContent = TX.start;
-{ const rk = LS.get('shiba_rank2', []); if (rk.length) $('best').textContent = TX.best(rk[0].d, rk[0].h); }
+const go = $('go'); go.disabled = false;
+function startTexts() {   /* 開始画面の JS で書く文字（はじめる・この端末の最高）。言語を選び直したときも書き直す */
+  if (!go.disabled) go.textContent = TX.start;
+  const rk = LS.get('shiba_rank2', []); if (rk.length) $('best').textContent = TX.best(rk[0].d, rk[0].h);
+  if (board && !$('rankBox').classList.contains('hide')) drawBoard();
+}
+startTexts();
 // リワード動画を見終わって読み直したとき：印を消してから、開始画面を飛ばして begin()（ふつうの「もう一度」と同じ始まり方。game_retry は読み直す前に送った）
 // 音は自動では鳴らせないので、最初に画面を押したときに鳴り始める（毛をつまんだときの audioInit と同じ）
 {
