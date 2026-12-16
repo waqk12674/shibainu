@@ -1089,7 +1089,7 @@ function genieeHead() {
 }
 showGenieeOverlay();
 // ---- リワード動画（ジーニーの WEB 動画リワード。2026-12-02 運営者、設定は head の ADS.reward・ADS.rewardEvery。手本は man-on-the-rock・corn）
-// ページを開いたときに1本読み（loadAllParallely）、動画を出す回（rewardTurn）で読めている（loaded）ときだけ「もう一度」を2行（#again.reward「(5秒広告を表示)」）にする。
+// ページを開いたときに1本読み（loadAllParallely）、動画を出す回（rewardTurn）で読めている（loaded）ときだけ「もう一度」を2行（#again.reward「(15秒広告を表示)」）にする。
 // 動画を出す回：前に動画を見終わってから、ふつうの「もう一度」を ADS.rewardEvery - 1 回以上押したあと（3 なら3回目）。
 // その回に読めていなければふつうの回にし、次の「もう一度」に持ち越す（4回目以降に読めていればその回に出す。2026-12-08）。
 // 押すと動画を出し（display）、見終わって閉じたら（closed の isRewarded か rewarded）数を0に戻して読み直し、開始画面を出さずにすぐ begin()（shiba_autostart。ふつうの「もう一度」と同じ始まり方。次の動画は読み直したページで読む）。
